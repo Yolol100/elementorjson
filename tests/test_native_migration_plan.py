@@ -1,5 +1,4 @@
 import contextlib
-import copy
 import io
 import json
 import os
@@ -50,6 +49,22 @@ class NativeMigration(unittest.TestCase):
                 self.assertEqual(report["status"],"MANUAL_MIGRATION_REQUIRED")
                 self.assertIsNone(markup)
                 self.assertEqual(mapping,[])
+    def test_entity_ambiguity_and_title_preservation(self):
+        for value in ("Example &amp; test", "Example &#38; test", "Example &copy; test", "\ud800"):
+            d=fixture()
+            d["content"][0]["elements"][0]["settings"]["title"]=value
+            self.assertIsNone(m.plan(d)[1])
+        d=fixture();d["title"]={"invalid":True}
+        self.assertIsNone(m.plan(d)[1])
+        d=fixture();d["title"]="Example &copy; title"
+        self.assertIsNone(m.plan(d)[1])
+    def test_invalid_layout_and_no_empty_candidate(self):
+        d=fixture();d["content"][0]["elType"]="section"
+        self.assertIsNone(m.plan(d)[1])
+        d=fixture();d["content"][0]["elType"]="column"
+        self.assertIsNone(m.plan(d)[1])
+        d=fixture();d["content"][0]["elements"]=[]
+        self.assertIsNone(m.plan(d)[1])
     def test_duplicate_and_shape(self):
         with self.assertRaises(m.Blocked):m.load_source(b'{"x":1,"x":2}')
         with self.assertRaises(m.Blocked):m.load_source(b'{"x":NaN}')
@@ -71,4 +86,5 @@ class NativeMigration(unittest.TestCase):
                 self.assertFalse(out.exists())
                 self.assertEqual(m.main([str(source),"--output",str(out),"--confirm-private-output"]),0)
                 self.assertTrue(out.exists())
+                self.assertEqual(json.loads(out.read_text())["source_title"],"Synthetic")
                 self.assertEqual(m.main([str(source),"--output",str(out),"--confirm-private-output"]),2)

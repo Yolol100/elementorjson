@@ -47,10 +47,14 @@ def plain_text(value):
     # No raw HTML, dynamic tokens, shortcode or markup interpretation.
     return (isinstance(value, str) and 0 < len(value) <= 10000
             and value == value.strip()
+            and html.unescape(value) == value
+            and not any(0xD800 <= ord(c) <= 0xDFFF for c in value)
             and all(c not in value for c in "<>[]{}\r\n\t\x00")
             and not any(ord(c) < 32 or ord(c) == 127 for c in value))
 
 def plan(data):
+    if not isinstance(data, dict):
+        raise Blocked("EXPECTED_DOCUMENT_OBJECT")
     reasons = Counter()
     kinds = Counter()
     ids = set()
@@ -58,6 +62,8 @@ def plan(data):
     count = 0
     if set(data) - ROOT_KEYS or data.get("version") != "0.4" or data.get("type") != "page":
         reasons["DOCUMENT_TYPE_VERSION_OR_UNKNOWN_FIELDS"] += 1
+    if "title" not in data or not plain_text(data["title"]):
+        reasons["PAGE_TITLE_REQUIRES_REVIEW"] += 1
     if data.get("page_settings", {}) not in ({}, []):
         reasons["PAGE_SETTINGS_REQUIRE_REVIEW"] += 1
     if not isinstance(data.get("content"), list) or not data["content"]:
@@ -84,6 +90,10 @@ def plan(data):
         if not isinstance(settings, (dict, list)) or (isinstance(settings, list) and settings):
             raise Blocked("INVALID_SETTINGS")
         settings = settings or {}
+        if kind == "section" and any(not isinstance(child, dict) or child.get("elType") != "column" for child in children):
+            reasons["INVALID_CLASSIC_SECTION_CHILDREN"] += 1
+        if kind == "column" and depth == 1:
+            reasons["INVALID_ROOT_COLUMN"] += 1
         inner = [visit(child, depth + 1) for child in children]
         if isinstance(kind, str) and kind in LAYOUT:
             kinds["layout"] += 1
@@ -120,6 +130,8 @@ def plan(data):
         return ""
 
     fragments = [visit(node, 1) for node in data["content"]]
+    if kinds["heading"] + kinds["paragraph"] == 0:
+        reasons["NO_SUPPORTED_TEXT_CONTENT"] += 1
     supported = not reasons
     # Do not emit partially converted pages. Group mapping is content-only,
     # not evidence that a default Elementor layout equals a core Group.
@@ -143,6 +155,8 @@ def main(argv=None):
     try:
         if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
             raise Blocked("CLI_LOCAL_ONLY")
+        if not args.source.is_file():
+            raise Blocked("REGULAR_SOURCE_FILE_REQUIRED")
         with args.source.open("rb") as handle:
             raw = handle.read(MAX_BYTES+1)
         report, markup, mapping = plan(load_source(raw))
@@ -155,7 +169,8 @@ def main(argv=None):
                 raise Blocked("PRIVATE_DIRECTORY_0700_REQUIRED")
             # Windows ACL must be verified by the local owner before use.
             payload = {"report": report, "source_sha256": hashlib.sha256(raw).hexdigest(),
-                       "candidate_post_content": markup, "element_mapping": mapping}
+                       "candidate_post_content": markup, "source_title": load_source(raw)["title"],
+                       "element_mapping": mapping}
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             with os.fdopen(os.open(out, flags, 0o600), "w", encoding="utf-8") as handle:
                 json.dump(payload, handle, ensure_ascii=False, indent=2)
