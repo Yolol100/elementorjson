@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_BYTES = 4 * 1024 * 1024
@@ -17,6 +18,14 @@ MAX_DEPTH = 30
 ROOT_KEYS = {"title", "type", "version", "content", "page_settings"}
 NODE_KEYS = {"id", "elType", "widgetType", "settings", "elements", "isInner"}
 LAYOUT = {"section", "column", "container"}
+# A deliberately narrow migration subset, not a universal Elementor schema.
+ALLOWED_CHILDREN = {
+    None: frozenset({"section", "container"}),
+    "section": frozenset({"column"}),
+    "column": frozenset({"widget", "section"}),
+    "container": frozenset({"container", "widget"}),
+    "widget": frozenset(),
+}
 ID = re.compile(r"[A-Fa-f0-9]{7,16}\Z")
 HEADINGS = {"h1", "h2", "h3", "h4", "h5", "h6"}
 
@@ -69,7 +78,7 @@ def plan(data):
     if not isinstance(data.get("content"), list) or not data["content"]:
         raise Blocked("MISSING_PAGE_CONTENT")
 
-    def visit(node, depth):
+    def visit(node, depth, parent):
         nonlocal count
         count += 1
         if count > MAX_NODES or depth > MAX_DEPTH:
@@ -81,6 +90,8 @@ def plan(data):
             raise Blocked("INVALID_OR_DUPLICATE_ELEMENT_ID")
         ids.add(identity)
         kind = node.get("elType")
+        if not isinstance(kind, str) or kind not in ALLOWED_CHILDREN.get(parent, frozenset()):
+            reasons["UNSUPPORTED_PARENT_CHILD_TOPOLOGY"] += 1
         if set(node) - NODE_KEYS or type(node.get("isInner", False)) is not bool:
             reasons["UNKNOWN_ELEMENT_FIELDS"] += 1
         children = node.get("elements")
@@ -90,11 +101,7 @@ def plan(data):
         if not isinstance(settings, (dict, list)) or (isinstance(settings, list) and settings):
             raise Blocked("INVALID_SETTINGS")
         settings = settings or {}
-        if kind == "section" and any(not isinstance(child, dict) or child.get("elType") != "column" for child in children):
-            reasons["INVALID_CLASSIC_SECTION_CHILDREN"] += 1
-        if kind == "column" and depth == 1:
-            reasons["INVALID_ROOT_COLUMN"] += 1
-        inner = [visit(child, depth + 1) for child in children]
+        inner = [visit(child, depth + 1, kind if isinstance(kind, str) else "") for child in children]
         if isinstance(kind, str) and kind in LAYOUT:
             kinds["layout"] += 1
             if settings or "widgetType" in node or not children:
@@ -129,7 +136,7 @@ def plan(data):
         reasons["WIDGET_OR_SETTINGS_REQUIRE_REVIEW"] += 1
         return ""
 
-    fragments = [visit(node, 1) for node in data["content"]]
+    fragments = [visit(node, 1, None) for node in data["content"]]
     if kinds["heading"] + kinds["paragraph"] == 0:
         reasons["NO_SUPPORTED_TEXT_CONTENT"] += 1
     supported = not reasons
@@ -146,6 +153,30 @@ def plan(data):
                                      "responsive_accessibility_functional_and_rollback", "independent_qa"]}
     return report, "\n\n".join(fragments) + "\n" if supported else None, mapping if supported else []
 
+def outside_checkout(path):
+    resolved = path.resolve()
+    # Check both spellings: a link inside the checkout and a link into it
+    # are both forbidden for real private source/candidate paths.
+    for candidate in (path.absolute(), resolved):
+        if candidate == ROOT or ROOT in candidate.parents:
+            raise Blocked("PRIVATE_PATH_INSIDE_CHECKOUT")
+    return resolved
+
+def publish_candidate(out, payload):
+    """Write privately, then publish the complete file without replacing a target."""
+    fd, name = tempfile.mkstemp(prefix=".migration-", suffix=".tmp", dir=out.parent)
+    temporary = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        # A same-directory hard link is atomic and refuses an existing path.
+        # If unsupported, fail closed; never fall back to overwriting.
+        os.link(temporary, out)
+    finally:
+        temporary.unlink(missing_ok=True)
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
@@ -155,25 +186,25 @@ def main(argv=None):
     try:
         if os.environ.get("CI") or os.environ.get("GITHUB_ACTIONS"):
             raise Blocked("CLI_LOCAL_ONLY")
-        if not args.source.is_file():
+        source = outside_checkout(args.source)
+        if not source.is_file():
             raise Blocked("REGULAR_SOURCE_FILE_REQUIRED")
-        with args.source.open("rb") as handle:
+        with source.open("rb") as handle:
             raw = handle.read(MAX_BYTES+1)
-        report, markup, mapping = plan(load_source(raw))
+        data = load_source(raw)
+        report, markup, mapping = plan(data)
         if args.output and markup is not None:
-            out = args.output.resolve()
-            if (not args.confirm_private_output or out == ROOT or ROOT in out.parents
-                    or not out.parent.is_dir() or out.exists()):
+            out = outside_checkout(args.output)
+            if (not args.confirm_private_output or not out.parent.is_dir()
+                    or out.exists() or args.output.is_symlink()):
                 raise Blocked("PRIVATE_NEW_OUTPUT_REQUIRED")
             if os.name == "posix" and out.parent.stat().st_mode & 0o077:
                 raise Blocked("PRIVATE_DIRECTORY_0700_REQUIRED")
             # Windows ACL must be verified by the local owner before use.
             payload = {"report": report, "source_sha256": hashlib.sha256(raw).hexdigest(),
-                       "candidate_post_content": markup, "source_title": load_source(raw)["title"],
+                       "candidate_post_content": markup, "source_title": data["title"],
                        "element_mapping": mapping}
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            with os.fdopen(os.open(out, flags, 0o600), "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
+            publish_candidate(out, payload)
         print(json.dumps(report))
         return 0 if markup is not None else 2
     except (Blocked, OSError, UnicodeError, RecursionError):

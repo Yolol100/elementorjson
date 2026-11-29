@@ -65,6 +65,61 @@ class NativeMigration(unittest.TestCase):
         self.assertIsNone(m.plan(d)[1])
         d=fixture();d["content"][0]["elements"]=[]
         self.assertIsNone(m.plan(d)[1])
+    def test_complete_topology(self):
+        def layout(kind, identity, children):
+            return {"id":identity,"elType":kind,"settings":{},"elements":children}
+        d=fixture()
+        d["content"]=d["content"][0]["elements"]
+        self.assertIsNone(m.plan(d)[1]) # root widgets
+        for parent, child in (("container","column"),("container","section"),
+                              ("column","column"),("column","container"),("section","section")):
+            d=fixture(); widgets=d["content"][0]["elements"]
+            candidate=layout(parent,"aaa0001",[layout(child,"aaa0004",widgets)])
+            if parent=="column":
+                candidate=layout("section","aaa0005",[candidate])
+            d["content"]=[candidate]
+            self.assertIsNone(m.plan(d)[1],(parent,child))
+        d=fixture(); widgets=d["content"][0]["elements"]
+        d["content"]=[layout("section","aaa0001",[layout("column","aaa0004",widgets)])]
+        self.assertEqual(m.plan(d)[0]["status"],"CONTENT_CANDIDATE_ONLY")
+        d=fixture(); widgets=d["content"][0]["elements"]
+        d["content"]=[layout("container","aaa0001",[layout("container","aaa0004",widgets)])]
+        self.assertEqual(m.plan(d)[0]["status"],"CONTENT_CANDIDATE_ONLY")
+    def test_private_source_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)/"repo";root.mkdir()
+            source=root/"private.json";source.write_text(json.dumps(fixture()))
+            with patch.object(m,"ROOT",root.resolve()),patch.dict(os.environ,{},clear=True),contextlib.redirect_stderr(io.StringIO()):
+                with patch.object(m,"load_source",side_effect=AssertionError("read forbidden")):
+                    self.assertEqual(m.main([str(source)]),2)
+                if os.name=="posix":
+                    alias=Path(tmp)/"alias.json";alias.symlink_to(source)
+                    with self.assertRaises(m.Blocked):
+                        m.outside_checkout(alias)
+                    outside=Path(tmp)/"outside.json";outside.write_text("{}")
+                    inside=root/"alias.json";inside.symlink_to(outside)
+                    with self.assertRaises(m.Blocked):
+                        m.outside_checkout(inside)
+    def test_failed_write_leaves_no_candidate_or_temp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source=Path(tmp)/"source.json";source.write_text(json.dumps(fixture()))
+            out=Path(tmp)/"candidate.json"
+            def partial(payload,handle,**kwargs):
+                handle.write("{")
+                raise OSError("synthetic disk full")
+            with patch.dict(os.environ,{},clear=True),contextlib.redirect_stdout(io.StringIO()),contextlib.redirect_stderr(io.StringIO()):
+                with patch.object(m.json,"dump",side_effect=partial):
+                    self.assertEqual(m.main([str(source),"--output",str(out),"--confirm-private-output"]),2)
+                self.assertEqual(set(Path(tmp).iterdir()),{source})
+                self.assertEqual(m.main([str(source),"--output",str(out),"--confirm-private-output"]),0)
+                self.assertEqual(set(Path(tmp).iterdir()),{source,out})
+    def test_atomic_publish_never_overwrites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out=Path(tmp)/"candidate.json";out.write_text("existing")
+            with self.assertRaises(FileExistsError):
+                m.publish_candidate(out,{"new":True})
+            self.assertEqual(out.read_text(),"existing")
+            self.assertEqual(set(Path(tmp).iterdir()),{out})
     def test_duplicate_and_shape(self):
         with self.assertRaises(m.Blocked):m.load_source(b'{"x":1,"x":2}')
         with self.assertRaises(m.Blocked):m.load_source(b'{"x":NaN}')
