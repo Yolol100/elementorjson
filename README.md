@@ -85,3 +85,5 @@ Voor runtime-, render-, Visual Target- of native Kit-wijzigingen moeten de relev
 ## Licentie
 
 Deze repository bevat momenteel geen open-sourcelicentie. Hergebruik, distributie of afgeleide werken zijn niet toegestaan zonder expliciete toestemming van de rechthebbende.
+
+<!-- Temporary required-check verification; do not merge. -->
