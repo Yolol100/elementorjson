@@ -28,3 +28,10 @@ target/inventory.json
 # OS/editor noise
 .DS_Store
 Thumbs.db
+
+# Additional local-only credential, dependency and log protections
+.envrc
+vendor/
+logs/
+.secrets/
+credentials.local.json
